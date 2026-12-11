@@ -2258,3 +2258,50 @@ def test_reconcile_does_not_rerun_comparator_on_unchanged_rejected_solution(pf_d
     capped = store.get_latest_campaign("cmp-loop", db_path=pf_db)
     assert capped["status"] == "paused"
     assert "errored 2 times" in capped["last_error"]
+
+
+def test_submit_proof_uses_lemma_owner_and_preserves_rejections(pf_db, monkeypatch):
+    api = _load_api_module()
+    store = api._mod("store")
+    project = store.create_project(
+        project_id="submit-demo",
+        title="Submit demo",
+        description="",
+        workspace_path="/tmp/submit-demo",
+        runner_mode="local",
+        wsl_distro="",
+        challenge_sha256="c" * 64,
+        theorem_names=["t"],
+        root_lemmas=[{"name": "t", "module_path": "src/Main.lean", "statement": "theorem t : True"}],
+    )
+    lemma = project["lemmas"][0]
+    calls = []
+
+    def gate(**kwargs):
+        calls.append(kwargs)
+        return {"accepted": False, "stage": "axiom_audit"}
+
+    monkeypatch.setattr(api._mod("lean_project"), "submit_lemma", gate)
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    route = f"/lemmas/{lemma['id']}/submit"
+    assert client.post(route, json={"code": "\n"}).status_code == 400
+    assert client.post("/lemmas/unknown/submit", json={"code": "theorem t : True := trivial"}).status_code == 404
+    result = client.post(route, json={
+        "code": "theorem t : True := by sorry",
+        "project_id": "wrong-project",
+        "module_path": "../outside.lean",
+    })
+    assert result.status_code == 200
+    assert result.json() == {"accepted": False, "stage": "axiom_audit"}
+    assert calls == [{
+        "project_id": "submit-demo",
+        "lemma_ref": lemma["id"],
+        "code": "theorem t : True := by sorry",
+    }]
+    store.mark_lemma_proved(
+        project_id="submit-demo", lemma_ref=lemma["id"], code="theorem t : True := trivial", axioms=[],
+    )
+    assert client.post(route, json={"code": "theorem t : True := trivial"}).status_code == 409
+    assert len(calls) == 1

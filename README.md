@@ -47,6 +47,11 @@ hermes plugins validate "<hermes home>/plugins/proof-finder"
 4. Start a proof from **Draft in chat** (collaborative Phase 0 statement drafting with vacuity
    checks) or **New Project** (lock an existing `Challenge.lean` by SHA-256 and start a campaign).
 
+In the Proofs page, select an unfinished lemma and choose **Submit proof** to enter its
+complete Lean file. Proof Finder runs the build and axiom audit before marking it proved.
+Build or axiom errors appear in the submission dialog so you can correct the proof and
+try again. After all lemmas are proved, use the **Comparator** tab to run verification.
+
 ## How it works
 
 ```mermaid

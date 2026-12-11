@@ -2394,6 +2394,7 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
   const qc = useQueryClient()
   const [checkResult, setCheckResult] = useState(null)
   const [showImports, setShowImports] = useState(false)
+  const [proofDraft, setProofDraft] = useState(null)
 
   const lemmaQuery = useQuery({
     queryKey: [ID, 'lemma', lemmaId],
@@ -2419,6 +2420,22 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
     }
   })
 
+  const submitMut = useMutation({
+    mutationFn: ({ id, code }) =>
+      rest(`/lemmas/${encodeURIComponent(id)}/submit`, {
+        method: 'POST',
+        body: { code },
+        timeoutMs: 360_000
+      }),
+    onSuccess: (result, { id }) => {
+      if (result.accepted) {
+        setProofDraft(current => (current?.id === id ? null : current))
+        host.notify({ kind: 'success', message: 'Proof submitted' })
+      }
+      void qc.invalidateQueries({ queryKey: [ID] })
+    }
+  })
+
   if (!lemmaId) {
     return jsx(EmptyState, {
       title: 'Select a lemma',
@@ -2441,6 +2458,9 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
   const lemma = lemmaQuery.data?.lemma
   if (!lemma) return null
   const meta = statusMeta(lemma.status)
+  const canSubmit = !campaignRunning && !['proved', 'verified', 'disproved'].includes(lemma.status)
+  const submission = submitMut.variables?.id === lemmaId ? submitMut.data : null
+  const submissionError = submitMut.variables?.id === lemmaId ? submitMut.error : null
 
   const sendToChat = () => {
     const prompt = `Load ONLY skill "proof-finder:proof-worker" and work on lemma "${lemma.name}" in proof project "${project.id}". Check proof_status first, use ONLY proof_* / lean_* tools for Lean work, and avoid repeating recorded dead ends.`
@@ -2490,6 +2510,17 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
                   children: checkMut.isPending ? 'Checking…' : 'Check in Lean'
                 })
               }),
+              canSubmit
+                ? jsx(Button, {
+                    size: 'xs',
+                    disabled: submitMut.isPending,
+                    onClick: () => {
+                      submitMut.reset()
+                      setProofDraft({ id: lemmaId, code: lemma.code || '' })
+                    },
+                    children: 'Submit proof'
+                  })
+                : null,
               jsx(Tip, {
                 label: campaignRunning
                   ? 'Open a separate manual chat on this lemma'
@@ -2512,6 +2543,81 @@ function LemmaInspector({ project, lemmaId, modelOverride, rest, launchChat, cam
             ]
           })
         ]
+      }),
+
+      jsx(Dialog, {
+        open: proofDraft?.id === lemmaId,
+        onOpenChange: open => {
+          if (!open && !submitMut.isPending) setProofDraft(null)
+        },
+        children: jsxs(DialogContent, {
+          className: 'max-w-2xl',
+          children: [
+            jsxs(DialogHeader, {
+              children: [
+                jsx(DialogTitle, { children: 'Submit proof' }),
+                jsx(DialogDescription, { children: `Submit the full Lean file for ${lemma.name}. Proof Finder builds it and checks its axioms.` })
+              ]
+            }),
+            jsxs('form', {
+              className: 'flex min-w-0 flex-col gap-3',
+              onSubmit: event => {
+                event.preventDefault()
+                if (canSubmit && !submitMut.isPending && proofDraft?.code.trim()) submitMut.mutate(proofDraft)
+              },
+              children: [
+                jsx(Textarea, {
+                  'aria-label': 'Lean proof source',
+                  className: 'font-mono text-xs',
+                  value: proofDraft?.code || '',
+                  rows: 10,
+                  disabled: submitMut.isPending,
+                  onChange: event => {
+                    const code = event.target.value
+                    setProofDraft(current => (current?.id === lemmaId ? { ...current, code } : current))
+                  }
+                }),
+                submissionError || submission?.accepted === false
+                  ? jsxs('div', {
+                      role: 'alert',
+                      className: 'min-w-0 text-xs text-destructive',
+                      children: [
+                        jsx('p', {
+                          children: submissionError
+                            ? submissionError.message
+                            : submission.stage === 'axiom_audit'
+                              ? 'The proof failed the axiom audit.'
+                              : 'The Lean build failed.'
+                        }),
+                        submission?.output
+                          ? jsx('pre', {
+                              className: 'max-h-40 overflow-auto whitespace-pre-wrap break-words',
+                              children: submission.output
+                            })
+                          : null
+                      ]
+                    })
+                  : null,
+                jsxs(DialogFooter, {
+                  children: [
+                    jsx(Button, {
+                      type: 'button',
+                      variant: 'outline',
+                      disabled: submitMut.isPending,
+                      onClick: () => setProofDraft(null),
+                      children: 'Cancel'
+                    }),
+                    jsx(Button, {
+                      type: 'submit',
+                      disabled: !canSubmit || submitMut.isPending || !proofDraft?.code.trim(),
+                      children: submitMut.isPending ? 'Submitting…' : 'Submit proof'
+                    })
+                  ]
+                })
+              ]
+            })
+          ]
+        })
       }),
 
       campaignRunning

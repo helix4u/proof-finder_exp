@@ -432,6 +432,44 @@ def get_lemma(lemma_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/lemmas/{lemma_id:path}/submit")
+def submit_proof(lemma_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Submit the lemma's complete Lean module through the standard proof gate."""
+    code = payload.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise HTTPException(status_code=400, detail="Enter the complete Lean file.")
+    store_mod = _mod("store")
+    lemma = store_mod.get_lemma(lemma_id)
+    if lemma is None:
+        raise HTTPException(status_code=404, detail="Lemma not found.")
+    project_id = lemma["project_id"]
+    proj_mod = _mod("lean_project")
+    project = store_mod.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    # Serialize the readiness checks and submission within this API process.
+    with proj_mod._workspace_build_lock(project["workspace_path"]):
+        current = store_mod.get_lemma(lemma_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Lemma not found.")
+        if current["status"] in {"proved", "verified", "disproved"}:
+            raise HTTPException(status_code=409, detail="This lemma already has a completed result.")
+        campaign = store_mod.get_latest_campaign(project_id)
+        if campaign and campaign["status"] == "running":
+            raise HTTPException(status_code=409, detail="Pause the proof campaign before submitting manually.")
+        if store_mod.get_running_verification(project_id):
+            raise HTTPException(status_code=409, detail="Wait for verification to finish before submitting.")
+        try:
+            return proj_mod.submit_lemma(project_id=project_id, lemma_ref=lemma_id, code=code)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Project or lemma no longer exists.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+
+
 @router.post("/lemmas/{lemma_id:path}/check")
 def check_lemma(lemma_id: str, payload: Optional[dict[str, Any]] = Body(default=None)) -> dict[str, Any]:
     store_mod = _mod("store")

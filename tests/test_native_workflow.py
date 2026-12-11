@@ -1,4 +1,5 @@
 import importlib
+import importlib.util
 import json
 import os
 import socket
@@ -7,6 +8,8 @@ import time
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires a native Windows AppContainer")
@@ -109,8 +112,25 @@ print(13)
     assert "0 + n = n" in goal["goals"][0]
     tools.get_lsp_pool().shutdown_all()
     assert call("lean_search", project_id="native-demo", scope="mathlib", query="exists_infinite_primes")["count"] > 0
-    submission = call("submit_lemma", project_id="native-demo", lemma="demo", code=code)
-    assert submission["accepted"], submission
+    # Exercise the same REST route Desktop calls, against native Lean and the test ledger.
+    app = FastAPI()
+    api_path = Path(__file__).resolve().parents[1] / "dashboard/plugin_api.py"
+    spec = importlib.util.spec_from_file_location("pf_native_dashboard_api", api_path)
+    assert spec and spec.loader
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    monkeypatch.setattr(api, "_mod", lambda name: importlib.import_module(f"{pf_pkg}.{name}"))
+    app.include_router(api.router)
+    client = TestClient(app)
+    route = "/lemmas/native-demo:demo/submit"
+    rejected_submission = client.post(route, json={"code": code.split(":= by")[0] + ":= by sorry\n"})
+    assert rejected_submission.status_code == 200, rejected_submission.text
+    assert rejected_submission.json()["disallowed_axioms"] == ["sorryAx"]
+    assert tools.store.get_project_detail("native-demo")["lemma_counts"]["closed"] == 0
+    submission = client.post(route, json={"code": code})
+    assert submission.status_code == 200, submission.text
+    assert submission.json()["accepted"], submission.json()
+    assert tools.store.get_project_detail("native-demo")["lemma_counts"]["closed"] == 1
 
     def verified(mode):
         result = call("verify", project_id="native-demo", mode=mode)
