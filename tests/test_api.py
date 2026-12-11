@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -24,6 +25,8 @@ def test_api_routes_list_detail_and_404(pf_db, monkeypatch):
     store.reset_schema_cache()
 
     runner_mod = api._mod("runner")
+    config = runner_mod.load_runner_config()
+    monkeypatch.setattr(runner_mod, "load_runner_config", lambda: replace(config, mode="wsl"))
     monkeypatch.setattr(
         runner_mod.LeanRunner,
         "probe_environment",
@@ -1979,12 +1982,16 @@ def test_isolated_per_worker_scratch_paths(pf_db, monkeypatch):
     store.reset_schema_cache()
 
     class _ScratchRunner:
+        mode = "local"
+        config = api._mod("runner").RunnerConfig(mode="local")
+
         def detect_mathlib_template(self) -> str:
             return "/tmp/pf-base"
 
     r = _ScratchRunner()
-    ws_a, rel_a, sc_a = tools_mod._resolve_workspace_and_path({"worker_id": "worker-alpha"}, runner=r)
-    ws_b, rel_b, sc_b = tools_mod._resolve_workspace_and_path({"worker_id": "worker-beta"}, runner=r)
+    runner_a, ws_a, rel_a, sc_a = tools_mod._resolve_workspace_and_path({"worker_id": "worker-alpha"}, runner=r)
+    runner_b, ws_b, rel_b, sc_b = tools_mod._resolve_workspace_and_path({"worker_id": "worker-beta"}, runner=r)
+    assert runner_a is r and runner_b is r
     assert ws_a == "/tmp/pf-base" and ws_b == "/tmp/pf-base"
     assert sc_a is True and sc_b is True
     assert rel_a != rel_b
@@ -1992,13 +1999,13 @@ def test_isolated_per_worker_scratch_paths(pf_db, monkeypatch):
     assert rel_b == "src/Scratch_worker_beta.lean"
 
     # Explicit legacy default "src/Scratch.lean" also isolates by session/task id; custom paths stay respected.
-    _, rel_s1, _ = tools_mod._resolve_workspace_and_path(
+    _, _, rel_s1, _ = tools_mod._resolve_workspace_and_path(
         {"rel_path": "src/Scratch.lean"},
         runner=r,
         kwargs={"session_id": "sess-123"},
     )
     assert rel_s1 == "src/Scratch_sess_123.lean"
-    _, rel_custom, _ = tools_mod._resolve_workspace_and_path({"rel_path": "src/CustomProbe.lean"}, runner=r)
+    _, _, rel_custom, _ = tools_mod._resolve_workspace_and_path({"rel_path": "src/CustomProbe.lean"}, runner=r)
     assert rel_custom == "src/CustomProbe.lean"
 
 

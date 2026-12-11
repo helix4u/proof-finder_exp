@@ -37,7 +37,7 @@ def get_status() -> dict[str, Any]:
     store_mod = _mod("store")
     lsp_mod = _mod("lean_lsp")
 
-    r = runner_mod.LeanRunner(runner_mod.load_runner_config())
+    r = _mod("windows_lean").project_runner(config=runner_mod.load_runner_config())
     env = r.probe_environment()
     projects = store_mod.list_projects()
     running_verifications = [
@@ -61,7 +61,7 @@ def get_status() -> dict[str, Any]:
 def start_setup(payload: Optional[dict[str, Any]] = Body(default=None)) -> dict[str, Any]:
     runner_mod = _mod("runner")
     body = payload or {}
-    r = runner_mod.LeanRunner(runner_mod.load_runner_config())
+    r = _mod("windows_lean").project_runner(config=runner_mod.load_runner_config())
     seed_from = str(body.get("seed_from") or "").strip() or None
     toolchain = str(body.get("lean_toolchain") or "").strip() or runner_mod._DEFAULT_LEAN_TOOLCHAIN
     try:
@@ -202,9 +202,8 @@ def get_project(project_id: str, attempts_limit: int = 40) -> dict[str, Any]:
     proj_mod = _mod("lean_project")
     runner_mod = _mod("runner")
     camp_mod = _mod("campaigns")
-    r = runner_mod.LeanRunner(runner_mod.load_runner_config())
     try:
-        proj_mod.reconcile_running_verification(project_id, runner=r)
+        proj_mod.reconcile_running_verification(project_id)
     except Exception:
         pass
     try:
@@ -212,6 +211,7 @@ def get_project(project_id: str, attempts_limit: int = 40) -> dict[str, Any]:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    r = _mod("windows_lean").project_runner(detail, config=runner_mod.load_runner_config())
     detail["challenge_integrity"] = proj_mod.check_challenge_integrity(detail, runner=r)
     try:
         detail["challenge_code"] = r.read_text(f"{detail['workspace_path'].rstrip('/')}/Challenge.lean")
@@ -416,6 +416,7 @@ def verify_project(project_id: str, payload: Optional[dict[str, Any]] = Body(def
 @router.get("/projects/{project_id}/verifications/{verification_id}")
 def get_verification(project_id: str, verification_id: int) -> dict[str, Any]:
     store_mod = _mod("store")
+    _mod("lean_project").reconcile_running_verification(project_id)
     v = store_mod.get_verification(verification_id)
     if not v or v["project_id"] != project_id:
         raise HTTPException(status_code=404, detail=f"Verification {verification_id} not found.")
@@ -445,7 +446,7 @@ def check_lemma(lemma_id: str, payload: Optional[dict[str, Any]] = Body(default=
         raise HTTPException(status_code=404, detail=f"Project {lemma['project_id']!r} not found.")
     body = payload or {}
     rel_path = proj_mod._validate_src_rel_path(lemma["module_path"])
-    r = runner_mod.LeanRunner(runner_mod.load_runner_config())
+    r = _mod("windows_lean").project_runner(proj, config=runner_mod.load_runner_config())
     ws = proj["workspace_path"].rstrip("/")
     code = body.get("code")
     if code is None:

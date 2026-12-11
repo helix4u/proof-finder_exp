@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+from pathlib import Path
 from typing import Any, Optional
 
 from .runner import LeanRunner, load_runner_config
+from .windows_lean import WindowsRunner
 
 _DECL_PREFIX = r"^(?:@\[[^\]]*\]\s*)?(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*(?:theorem|lemma|def|abbrev|structure|class|inductive|instance)\s+"
 
@@ -42,7 +46,12 @@ def search_declarations(
     if scope in ("all", "project"):
         targets.append(("project", f"{ws}/src"))
     if scope in ("all", "mathlib"):
-        targets.append(("mathlib", f"{ws}/.lake/packages/mathlib/Mathlib"))
+        packages = (
+            r.workspace_packages(ws).as_posix()
+            if isinstance(r, WindowsRunner)
+            else f"{ws}/.lake/packages"
+        )
+        targets.append(("mathlib", f"{packages}/mathlib/Mathlib"))
 
     hits: list[dict[str, Any]] = []
     for label, root in targets:
@@ -60,6 +69,41 @@ else
   grep -rn -i -E --include='*.lean' "$pat" "$root" 2>/dev/null | head -n "$cap"
 fi
 """
+        if isinstance(r, WindowsRunner):
+            if not Path(root).is_dir():
+                continue
+            outcome = subprocess.run(
+                ["rg.exe", "--json", "--ignore-case", "-g", "*.lean", "-m", "5", "-e", pattern, "."],
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if outcome.returncode not in (0, 1):
+                raise RuntimeError(f"Native Windows Mathlib search failed: {outcome.stderr.strip()}")
+            out = outcome.stdout
+            for record in map(json.loads, out.splitlines()):
+                if record["type"] != "match":
+                    continue
+                match = record["data"]
+                rel = Path(match["path"]["text"]).as_posix()
+                module = _path_to_module(rel)
+                if label == "mathlib":
+                    module = f"Mathlib.{module}"
+                hits.append(
+                    {
+                        "scope": label,
+                        "module": module,
+                        "import_line": f"import {module}",
+                        "file": rel,
+                        "line": match["line_number"],
+                        "declaration": match["lines"]["text"].strip()[:260],
+                    }
+                )
+                if len(hits) >= max_results:
+                    break
+            continue
         rc, out, _ = r.run_bash(script, args=[root, pattern, str(remaining)], timeout=30)
         if rc not in (0, 1):
             continue

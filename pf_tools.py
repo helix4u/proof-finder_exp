@@ -18,6 +18,7 @@ from .lean_project import (
     init_project,
     parse_theorems_from_challenge,
     prepare_decomposition_stubs,
+    reconcile_running_verification,
     start_comparator,
     submit_disproof,
     submit_lemma,
@@ -25,6 +26,7 @@ from .lean_project import (
 from .runner import LeanRunner, load_runner_config
 from .search import search_declarations
 from . import store
+from .windows_lean import project_runner, scratch_lean_context
 
 logger = logging.getLogger(__name__)
 
@@ -74,10 +76,8 @@ def _handle_propose_challenge(args: dict[str, Any], **kwargs: Any) -> str:
         compiles = False
         sorry_count = 0
         if not args.get("skip_check", False):
-            runner = LeanRunner(load_runner_config())
-            template = runner.detect_mathlib_template()
-            if not template:
-                return _err("Mathlib base workspace is not initialized yet. Open Proofs -> Setup Mathlib.")
+            runner = project_runner(config=load_runner_config())
+            runner, template = scratch_lean_context(runner)
             sess = get_lsp_pool().get(template, runner=runner)
             scratch_path = _default_scratch_rel_path(args, kwargs)
             chk = sess.check_code(scratch_path, challenge_code, timeout=float(runner.config.default_timeout_seconds))
@@ -146,8 +146,8 @@ def _resolve_workspace_and_path(
     runner: LeanRunner,
     allow_scratch: bool = True,
     kwargs: dict[str, Any] | None = None,
-) -> tuple[str, str, bool]:
-    """Return ``(workspace_path, rel_path, is_scratch)``.
+) -> tuple[LeanRunner, str, str, bool]:
+    """Resolve the runner and file for a project or scratch check.
 
     When ``project_id`` is omitted and ``allow_scratch`` is True, targets an isolated per-worker
     scratch file under the standalone Mathlib base workspace so concurrent callers never contend.
@@ -158,20 +158,16 @@ def _resolve_workspace_and_path(
         if not proj:
             raise KeyError(f"Project {pid!r} not found.")
         rel_path = _validate_src_rel_path(str(args.get("rel_path") or "src/Main.lean"))
-        return proj["workspace_path"].rstrip("/"), rel_path, False
+        return project_runner(proj, config=runner.config), proj["workspace_path"].rstrip("/"), rel_path, False
 
     if not allow_scratch:
         raise ValueError("project_id is required.")
-    template = runner.detect_mathlib_template()
-    if not template:
-        raise RuntimeError(
-            "Mathlib base workspace is not initialized yet. Open Proofs -> Setup Mathlib (or configure mathlib_template_dir)."
-        )
+    runner, template = scratch_lean_context(runner)
     explicit_rel = str(args.get("rel_path") or "").strip()
     if not explicit_rel or explicit_rel == "src/Scratch.lean":
         explicit_rel = _default_scratch_rel_path(args, kwargs)
     rel_path = _validate_src_rel_path(explicit_rel)
-    return template.rstrip("/"), rel_path, True
+    return runner, template, rel_path, True
 
 
 def _validate_readable_rel_path(rel_path: str) -> str:
@@ -191,7 +187,7 @@ def _handle_status(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         pid = (args.get("project_id") or "").strip()
         if not pid:
-            runner = LeanRunner(load_runner_config())
+            runner = project_runner(config=load_runner_config())
             env = runner.probe_environment(include_paths=False) if args.get("include_environment") else None
             # Expose project slugs (not host paths) for active warm LSP sessions.
             projects = store.list_projects()
@@ -210,7 +206,7 @@ def _handle_status(args: dict[str, Any], **kwargs: Any) -> str:
             if not proj:
                 return _err(f"Project {pid!r} not found.")
             rel = _validate_readable_rel_path(file_ref)
-            runner = LeanRunner(load_runner_config())
+            runner = project_runner(proj, config=load_runner_config())
             raw_text = runner.read_text(f"{proj['workspace_path'].rstrip('/')}/{rel}")
             if raw_text is None:
                 return _err(f"File {rel!r} not found in project {pid!r}.")
@@ -362,8 +358,10 @@ def _has_stale_import_diag(result: dict[str, Any]) -> bool:
 
 def _handle_lean_check(args: dict[str, Any], **kwargs: Any) -> str:
     try:
-        runner = LeanRunner(load_runner_config())
-        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
+        runner = project_runner(config=load_runner_config())
+        runner, ws, rel_path, is_scratch = _resolve_workspace_and_path(
+            args, runner=runner, allow_scratch=True, kwargs=kwargs
+        )
         code = args.get("code")
         if code is None:
             if is_scratch:
@@ -407,7 +405,7 @@ def _handle_math_python(args: dict[str, Any], **kwargs: Any) -> str:
         if not code.strip():
             return _err("`code` must be non-empty Python source.")
         timeout = float(args.get("timeout_seconds") or 30.0)
-        runner = LeanRunner(load_runner_config())
+        runner = project_runner(config=load_runner_config())
         res = runner.run_math_python(code, timeout=timeout)
         return _ok(res)
     except Exception as exc:
@@ -416,8 +414,10 @@ def _handle_math_python(args: dict[str, Any], **kwargs: Any) -> str:
 
 def _handle_lean_goal(args: dict[str, Any], **kwargs: Any) -> str:
     try:
-        runner = LeanRunner(load_runner_config())
-        ws, rel_path, is_scratch = _resolve_workspace_and_path(args, runner=runner, allow_scratch=True, kwargs=kwargs)
+        runner = project_runner(config=load_runner_config())
+        runner, ws, rel_path, is_scratch = _resolve_workspace_and_path(
+            args, runner=runner, allow_scratch=True, kwargs=kwargs
+        )
         line = int(args["line"])
         col = int(args.get("col", 1))
         code = args.get("code")
@@ -440,19 +440,17 @@ def _handle_lean_goal(args: dict[str, Any], **kwargs: Any) -> str:
 
 def _handle_lean_search(args: dict[str, Any], **kwargs: Any) -> str:
     try:
-        runner = LeanRunner(load_runner_config())
+        runner = project_runner(config=load_runner_config())
         pid = str(args.get("project_id") or "").strip()
         if pid:
             proj = store.get_project(pid)
             if not proj:
                 return _err(f"Project {pid!r} not found.")
             ws = proj["workspace_path"]
+            runner = project_runner(proj, config=runner.config)
             scope = str(args.get("scope") or "all")
         else:
-            template = runner.detect_mathlib_template()
-            if not template:
-                return _err("Mathlib base workspace is not initialized yet. Open Proofs -> Setup Mathlib.")
-            ws = template
+            runner, ws = scratch_lean_context(runner)
             scope = "mathlib"
         res = search_declarations(
             ws,
@@ -503,7 +501,7 @@ def _handle_decompose(args: dict[str, Any], **kwargs: Any) -> str:
         parent = store.resolve_lemma(pid, parent_ref)
         rel_path = _validate_src_rel_path(parent["module_path"])
 
-        runner = LeanRunner(load_runner_config())
+        runner = project_runner(proj, config=load_runner_config())
         sub_copies = [dict(s) for s in sublemmas]
         stubs_info = None
         if args.get("create_stubs", True):
@@ -648,6 +646,7 @@ def _handle_verify(args: dict[str, Any], **kwargs: Any) -> str:
         pid = str(args["project_id"]).strip()
         vid = args.get("verification_id")
         if vid is not None:
+            reconcile_running_verification(pid)
             v = store.get_verification(int(vid))
             if not v or v["project_id"] != pid:
                 return _err(f"Verification {vid} not found for project {pid!r}.")

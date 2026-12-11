@@ -57,15 +57,16 @@ class LeanLspSession:
         self._closed = False
         self._stderr_tail: list[str] = []
 
-        self._proc = self.runner.spawn_bash(
-            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nexec lake env lean --server',
-            cwd=self.workspace_path,
-        )
+        self._proc = self.runner.spawn_lean_server(self.workspace_path)
         self._reader = threading.Thread(target=self._read_loop, name="lean-lsp-reader", daemon=True)
         self._err_reader = threading.Thread(target=self._stderr_loop, name="lean-lsp-stderr", daemon=True)
         self._reader.start()
         self._err_reader.start()
-        self._initialize()
+        try:
+            self._initialize()
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def alive(self) -> bool:
@@ -113,7 +114,7 @@ class LeanLspSession:
             "initialize",
             {
                 "processId": None,
-                "rootUri": f"file://{self.workspace_path}",
+                "rootUri": self.runner.file_uri(self.workspace_path),
                 "capabilities": {},
             },
             timeout=60.0,
@@ -202,7 +203,7 @@ class LeanLspSession:
 
     def _uri_for(self, rel_path: str) -> str:
         clean = _clean_rel_path(rel_path)
-        return f"file://{self.workspace_path}/{clean}"
+        return self.runner.file_uri(f"{self.workspace_path}/{clean}")
 
     def sync_document(self, rel_path: str, text: str, timeout: float = 90.0) -> tuple[str, list[dict[str, Any]], int]:
         """Open or update a document and block via ``textDocument/waitForDiagnostics`` until version finishes."""

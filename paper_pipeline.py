@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -27,7 +28,8 @@ from typing import Any, Optional
 
 from . import campaigns, store
 from .events import emit_event
-from .runner import LeanRunner, load_runner_config
+from .runner import LeanRunner
+from .windows_lean import WindowsRunner, project_runner, safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -493,6 +495,15 @@ def _build_referee_prompt(
 def _archive_referee_artifacts(runner: LeanRunner, paper_dir: str, tag: str) -> None:
     """Preserve prior REFEREE_REPORT.md / referee_verdict.json under history/ and clear stale verdict."""
     try:
+        if isinstance(runner, WindowsRunner):
+            target = safe_path(Path(paper_dir) / "history" / tag)
+            target.mkdir(parents=True, exist_ok=True)
+            for name in ("REFEREE_REPORT.md", "referee_verdict.json", "REVISION_NOTES.md"):
+                path = safe_path(Path(paper_dir) / name)
+                if path.is_file():
+                    shutil.copyfile(path, safe_path(target / name))
+            safe_path(Path(paper_dir) / "referee_verdict.json").unlink(missing_ok=True)
+            return
         runner.run_bash(
             'mkdir -p "$1/history/$2" && '
             'for f in REFEREE_REPORT.md referee_verdict.json REVISION_NOTES.md; do '
@@ -603,7 +614,7 @@ def start_paper_run(
     if existing and existing.get("status") in _ACTIVE_PAPER_STATUSES:
         return existing
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(store.get_project(project_id, db_path=db_path))
     brief = _collect_project_brief(
         project_id,
         r,
@@ -626,7 +637,10 @@ def start_paper_run(
 
     # Ensure <workspace>/paper exists inside runner
     try:
-        r.run_bash('mkdir -p "$1"', args=[paper_dir], timeout=15)
+        if isinstance(r, WindowsRunner):
+            safe_path(paper_dir).mkdir(parents=True, exist_ok=True)
+        else:
+            r.run_bash('mkdir -p "$1"', args=[paper_dir], timeout=15)
     except Exception:
         pass
 
@@ -725,7 +739,7 @@ def continue_paper_run(
     if status in _ACTIVE_PAPER_STATUSES:
         return run
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(store.get_project(project_id, db_path=db_path))
     brief = _collect_project_brief(
         project_id,
         r,
@@ -921,7 +935,7 @@ def _reconcile_paper_run_locked(
     if t_status != "done" or not auto_advance:
         return run
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(store.get_project(project_id, db_path=db_path))
     brief = _collect_project_brief(
         project_id,
         r,
@@ -1051,7 +1065,7 @@ def read_paper_artifacts(
     proj = store.get_project(project_id, db_path=db_path)
     if not proj:
         raise KeyError(f"Project {project_id!r} not found.")
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(proj)
     ws = proj["workspace_path"].rstrip("/")
     paper_dir = f"{ws}/paper"
     run = store.get_latest_paper_run(project_id, db_path=db_path)
@@ -1080,9 +1094,12 @@ def read_paper_artifacts(
     try:
         if r.path_exists(f"{paper_dir}/paper.pdf"):
             pdf_exists = True
-            rc, out, _ = r.run_bash('stat -c %s "$1" 2>/dev/null || wc -c < "$1"', args=[f"{paper_dir}/paper.pdf"], timeout=10)
-            if rc == 0 and out.strip().isdigit():
-                pdf_bytes_len = int(out.strip())
+            if isinstance(r, WindowsRunner):
+                pdf_bytes_len = safe_path(f"{paper_dir}/paper.pdf").stat().st_size
+            else:
+                rc, out, _ = r.run_bash('stat -c %s "$1" 2>/dev/null || wc -c < "$1"', args=[f"{paper_dir}/paper.pdf"], timeout=10)
+                if rc == 0 and out.strip().isdigit():
+                    pdf_bytes_len = int(out.strip())
     except Exception:
         pass
 
@@ -1112,10 +1129,12 @@ def read_paper_pdf_bytes(
     proj = store.get_project(project_id, db_path=db_path)
     if not proj:
         raise KeyError(f"Project {project_id!r} not found.")
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(proj)
     pdf_path = f"{proj['workspace_path'].rstrip('/')}/paper/paper.pdf"
     if not r.path_exists(pdf_path):
         raise FileNotFoundError(f"Compiled PDF not found at {pdf_path}.")
+    if isinstance(r, WindowsRunner):
+        return safe_path(pdf_path).read_bytes()
     rc, out, err = r.run_bash('base64 -w 0 "$1" 2>/dev/null || base64 "$1"', args=[pdf_path], timeout=30)
     if rc != 0:
         raise RuntimeError(f"Failed reading PDF: {err}")

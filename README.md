@@ -15,7 +15,7 @@ Lean 4 proofs, six-kernel verification receipts, and companion papers produced w
 | --- | --- | --- |
 | Linux | `local` | Native Lean 4, `bwrap` sandboxing, and `lake comparator` |
 | macOS | `local` | Native Lean 4; `math_python` falls back to isolated temp subprocess when `bwrap` is absent |
-| Windows | `wsl` | Bridges Lean 4, `lake`, `bwrap`, and `math_python` through WSL (`wsl_distro`, default `Ubuntu`) |
+| Windows | `windows` | Native Lean and Lake, with AppContainer isolation for verification and `math_python` |
 
 ## Requirements
 
@@ -61,7 +61,7 @@ flowchart LR
 - **Zero-trust verification:** `Challenge.lean` is locked by SHA-256 at project creation.
   `proof_submit_lemma` enforces `lake build` and `#print axioms` (standard axioms only: `propext`,
   `Classical.choice`, `Quot.sound`). `proof_verify` runs `lake comparator` (`plain` or `--paranoid`)
-  in an isolated `bwrap` sandbox.
+  inside Bubblewrap on Linux and WSL or a capability-free AppContainer on native Windows.
 - **Dual-polarity discovery:** Phase A can run a structure-guided counterexample worker alongside
   proof researchers; root disproofs require a kernel-checked Lean contradiction bridge via
   `proof_submit_disproof`.

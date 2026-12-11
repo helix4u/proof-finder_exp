@@ -41,7 +41,7 @@ config_schema:
   runner_mode:
     type: str
     default: "auto"
-    description: "Execution mode for Lean and lake: auto (local on Linux/macOS, WSL on Windows), local, or wsl."
+    description: "Execution mode for Lean and lake: auto (native on Windows, Linux and macOS), windows, local, or wsl."
   wsl_distro:
     type: str
     default: "Ubuntu"
@@ -62,6 +62,18 @@ config_schema:
     type: int
     default: 90
     description: "Default timeout in seconds for warm Lean LSP checks and goals."
+  windows_scratch_toolchain:
+    type: str
+    default: ""
+    description: "Optional native Windows Lean toolchain directory containing bin/lean.exe and bin/lake.exe for scratch proof checks."
+  windows_scratch_workspace:
+    type: str
+    default: ""
+    description: "Optional native Windows Mathlib template for scratch checks and projects."
+  windows_sandbox_root:
+    type: str
+    default: ""
+    description: "Provisioned AppContainer runtime and job root for native verification and Python."
   comparator_timeout_seconds:
     type: int
     default: 7200

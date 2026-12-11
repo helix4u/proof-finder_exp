@@ -57,13 +57,16 @@ class RunnerConfig:
     lean_toolchain: str = _DEFAULT_LEAN_TOOLCHAIN
     default_timeout_seconds: int = 90
     comparator_timeout_seconds: int = 7200
+    windows_scratch_toolchain: str = ""
+    windows_scratch_workspace: str = ""
+    windows_sandbox_root: str = ""
 
     @property
     def effective_mode(self) -> str:
         m = (self.mode or "auto").strip().lower()
-        if m in ("local", "wsl"):
+        if m in ("local", "wsl", "windows"):
             return m
-        return "wsl" if platform.system().lower() == "windows" else "local"
+        return "windows" if platform.system().lower() == "windows" else "local"
 
 
 def load_runner_config() -> RunnerConfig:
@@ -108,6 +111,9 @@ def load_runner_config() -> RunnerConfig:
         ).strip(),
         default_timeout_seconds=int(settings.get("default_timeout_seconds") or 90),
         comparator_timeout_seconds=int(settings.get("comparator_timeout_seconds") or 7200),
+        windows_scratch_toolchain=str(settings.get("windows_scratch_toolchain") or ""),
+        windows_scratch_workspace=str(settings.get("windows_scratch_workspace") or ""),
+        windows_sandbox_root=str(settings.get("windows_sandbox_root") or ""),
     )
 
 
@@ -223,6 +229,17 @@ class LeanRunner:
             creationflags=_NO_WINDOW if platform.system().lower() == "windows" else 0,
         )
 
+    def spawn_lean_server(self, workspace: str) -> subprocess.Popen[bytes]:
+        return self.spawn_bash(
+            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nexec lake env lean --server',
+            cwd=workspace,
+        )
+
+    def file_uri(self, path: str) -> str:
+        from urllib.parse import quote
+
+        return "file://" + quote(path, safe="/")
+
     def expand_path(self, raw_path: str) -> str:
         """Resolve `~` inside the runner environment."""
         if not raw_path.startswith("~"):
@@ -238,6 +255,8 @@ class LeanRunner:
         return raw_path
 
     def path_exists(self, path: str) -> bool:
+        if self.mode == "local":
+            return Path(path).exists()
         rc, _, _ = self.run_bash('test -e "$1"', args=[path], timeout=15)
         return rc == 0
 

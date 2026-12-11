@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import os
+
+import pytest
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exercises the POSIX shell runner")
 def test_math_python_ignores_host_pythonpath(tmp_path, monkeypatch, pf_pkg):
     """The sandbox must run with a clean import environment.
 

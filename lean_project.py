@@ -6,14 +6,17 @@ import hashlib
 import json
 import logging
 import re
+import shutil
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from .events import emit_event
 from .lean_lsp import get_lsp_pool
-from .runner import LeanRunner, load_runner_config
+from .runner import LeanRunner
+from .windows_lean import WindowsRunner, build_lock, project_runner, safe_path
 from . import store
 
 logger = logging.getLogger(__name__)
@@ -67,6 +70,9 @@ def _run_locked_lake_build(
         'fi\n'
     )
     with _workspace_build_lock(ws):
+        if isinstance(r, WindowsRunner):
+            with build_lock(ws):
+                return r.run_lake(["build", *modules], cwd=ws, timeout=timeout)
         return r.run_bash(script, args=modules, cwd=ws, timeout=timeout)
 
 
@@ -155,10 +161,11 @@ def _lake_package_name(project_slug: str) -> str:
     return safe_name
 
 
-def _build_lakefile(project_slug: str, mathlib_rev: str) -> str:
+def _build_lakefile(project_slug: str, mathlib_rev: str, packages_dir: str = ".lake/packages") -> str:
     safe_name = _lake_package_name(project_slug)
     return f'''name = "{safe_name}"
 srcDir = "src"
+packagesDir = {json.dumps(packages_dir)}
 defaultTargets = ["Lemmas", "Main"]
 
 [leanOptions]
@@ -205,7 +212,7 @@ def init_project(
     root_lemmas = parse_theorems_from_challenge(challenge_code, theorem_names)
     resolved_names = [item["name"] for item in root_lemmas]
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner()
     ws_root = r.expand_path(r.config.workspaces_root).rstrip("/")
     workspace = f"{ws_root}/{pid}"
     template = r.detect_mathlib_template()
@@ -253,14 +260,22 @@ for pkg_dir in "$tpl"/.lake/packages/*; do
 done
 """
     pkg_name = _lake_package_name(pid)
-    rc, out, err = r.run_bash(scaffold_script, args=[template, workspace, pkg_name], timeout=120)
-    if rc != 0:
-        raise RuntimeError(f"Failed to scaffold Lean workspace: {err.strip() or out.strip()}")
-    mathlib_rev = (out.strip().splitlines() or [""])[-1].strip()
+    if isinstance(r, WindowsRunner):
+        if store.get_project(pid, db_path=db_path):
+            raise ValueError(f"Proof workspace already exists: {pid}")
+        safe_path(workspace).mkdir(parents=True, exist_ok=False)
+        mathlib_rev = r.scaffold(template, workspace, pkg_name)
+        packages = r.mathlib_path().as_posix()
+    else:
+        rc, out, err = r.run_bash(scaffold_script, args=[template, workspace, pkg_name], timeout=120)
+        if rc != 0:
+            raise RuntimeError(f"Failed to scaffold Lean workspace: {err.strip() or out.strip()}")
+        mathlib_rev = (out.strip().splitlines() or [""])[-1].strip()
+        packages = ".lake/packages"
     if not mathlib_rev:
         raise RuntimeError("Could not determine mathlib revision from template lake-manifest.json.")
 
-    lakefile_toml = _build_lakefile(pid, mathlib_rev)
+    lakefile_toml = _build_lakefile(pid, mathlib_rev, packages)
     solution_code = initial_solution if initial_solution is not None else challenge_code
     comparator_cfg = json.dumps(
         {
@@ -275,7 +290,7 @@ done
 
     r.write_text(f"{workspace}/lakefile.toml", lakefile_toml)
     r.write_text(f"{workspace}/Challenge.lean", challenge_code.rstrip() + "\n")
-    r.write_text(f"{workspace}/src/Statements.lean", "import Mathlib\n")
+    r.write_text(f"{workspace}/src/Statements.lean", "" if isinstance(r, WindowsRunner) else "import Mathlib\n")
     r.write_text(f"{workspace}/src/Lemmas/Init.lean", "-- Shared helper lemmas live under src/Lemmas/.\n")
     r.write_text(f"{workspace}/src/Main.lean", solution_code.rstrip() + "\n")
     r.write_text(f"{workspace}/comparator.json", comparator_cfg)
@@ -291,7 +306,10 @@ done
         if rc_chk != 0:
             # Remove the broken unfrozen scaffold so the failed slug stays free to retry.
             try:
-                r.run_bash('rm -rf -- "$1"', args=[workspace], timeout=30)
+                if isinstance(r, WindowsRunner):
+                    shutil.rmtree(safe_path(workspace))
+                else:
+                    r.run_bash('rm -rf -- "$1"', args=[workspace], timeout=30)
             except Exception:
                 pass
             diag = (out_chk + "\n" + err_chk).strip()[-2500:]
@@ -320,7 +338,7 @@ done
 
 
 def check_challenge_integrity(project: dict[str, Any], runner: Optional[LeanRunner] = None) -> dict[str, Any]:
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(project)
     challenge_path = f"{project['workspace_path'].rstrip('/')}/Challenge.lean"
     try:
         current_sha = r.file_sha256(challenge_path)
@@ -381,7 +399,7 @@ def prepare_decomposition_stubs(
       2. Resets the workspace LSP after building new stub ``.olean``s so Lean never caches a stale
          ``lake setup-file`` import failure.
     """
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(project)
     ws = project["workspace_path"].rstrip("/")
     created_files: list[str] = []
     modules_to_build: list[str] = []
@@ -394,7 +412,10 @@ def prepare_decomposition_stubs(
         rel_path = _validate_src_rel_path(raw_path)
         sub["module_path"] = rel_path
         full_path = f"{ws}/{rel_path}"
-        rc_ex, _, _ = r.run_bash('test -f "$1"', args=[full_path], timeout=10)
+        if isinstance(r, WindowsRunner):
+            rc_ex = 0 if r.path_exists(full_path) else 1
+        else:
+            rc_ex, _, _ = r.run_bash('test -f "$1"', args=[full_path], timeout=10)
         if rc_ex != 0:
             stub_code = str(sub.get("code") or "").strip()
             if not stub_code:
@@ -447,7 +468,7 @@ def compile_blueprint(
         raise ValueError("At most 120 modules may be compiled per blueprint call; batch larger trees in layers.")
 
     proj = store.get_project_detail(project_id, attempts_limit=5, db_path=db_path)
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(proj)
     ws = proj["workspace_path"].rstrip("/")
 
     proved_paths = {
@@ -554,7 +575,7 @@ def submit_lemma(
     if not _SAFE_LEAN_IDENT_RE.fullmatch(decl_name):
         raise ValueError(f"Unsafe declaration name: {decl_name!r}")
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(proj)
     ws = proj["workspace_path"].rstrip("/")
     full_path = f"{ws}/{rel_path}"
     # Build the module under the workspace flock so parallel workers never collide on .lake/.
@@ -594,12 +615,16 @@ def submit_lemma(
 
     # Check exact axioms via a fresh Lean invocation importing the built module.
     audit_src = f"import {module_name}\n#print axioms {decl_name}\n"
-    rc_ax, out_ax, err_ax = r.run_bash(
-        'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nlake env lean --stdin',
-        cwd=ws,
-        stdin_text=audit_src,
-        timeout=max(r.config.default_timeout_seconds, 120),
-    )
+    if isinstance(r, WindowsRunner):
+        rc_ax, out_ax, err_ax = r.run_lake(
+            ["env", "lean", "--stdin"], cwd=ws, stdin_text=audit_src,
+            timeout=max(r.config.default_timeout_seconds, 120),
+        )
+    else:
+        rc_ax, out_ax, err_ax = r.run_bash(
+            'export PATH="$(lean --print-prefix 2>/dev/null)/bin:$PATH"\nlake env lean --stdin',
+            cwd=ws, stdin_text=audit_src, timeout=max(r.config.default_timeout_seconds, 120),
+        )
     combined_ax = (out_ax + "\n" + err_ax).strip()
     recognized, axioms = parse_print_axioms(combined_ax)
     disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
@@ -710,7 +735,7 @@ def submit_disproof(
         raise ValueError("Disproof must live in a dedicated module (default src/Lemmas/Disproof.lean), not src/Main.lean.")
     module_name = _src_rel_to_module(rel_path)
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(proj)
     integrity = check_challenge_integrity(proj, runner=r)
     if not integrity["intact"]:
         return {
@@ -759,12 +784,16 @@ def submit_disproof(
         f"example : False := (_root_.{disproof_ident}) (_root_.{target_ident})\n"
         f"#print axioms _root_.{disproof_ident}\n"
     )
-    rc_ax, out_ax, err_ax = r.run_bash(
-        'printf "%s" "$1" | lake env lean --stdin',
-        args=[bridge_code],
-        cwd=ws,
-        timeout=max(r.config.default_timeout_seconds, 120),
-    )
+    if isinstance(r, WindowsRunner):
+        rc_ax, out_ax, err_ax = r.run_lake(
+            ["env", "lean", "--stdin"], cwd=ws, stdin_text=bridge_code,
+            timeout=max(r.config.default_timeout_seconds, 120),
+        )
+    else:
+        rc_ax, out_ax, err_ax = r.run_bash(
+            'printf "%s" "$1" | lake env lean --stdin', args=[bridge_code],
+            cwd=ws, timeout=max(r.config.default_timeout_seconds, 120),
+        )
     combined_ax = (out_ax + "\n" + err_ax).strip()
     recognized, axioms = parse_print_axioms(combined_ax)
     disallowed = [a for a in axioms if a not in store.STANDARD_AXIOMS]
@@ -872,6 +901,13 @@ def _parse_accepted_kernels(output: str) -> list[str]:
 
 def _is_comparator_alive(runner: LeanRunner, log_path: str) -> Optional[bool]:
     """Return True if the detached comparator for ``log_path`` is still alive, False if gone, None if unknown."""
+    if isinstance(runner, WindowsRunner):
+        from .windows_sandbox import process_identity
+        try:
+            pid, created = map(int, runner.read_text(f"{log_path}.pid").split())
+        except (OSError, ValueError):
+            return False
+        return process_identity(pid) == created
     if not log_path:
         return None
     script = r"""
@@ -966,7 +1002,7 @@ def reconcile_running_verification(
         return running
 
     try:
-        r = runner or LeanRunner(load_runner_config())
+        r = runner or project_runner(store.get_project(project_id, db_path=db_path))
     except Exception:
         return running
 
@@ -989,7 +1025,13 @@ def reconcile_running_verification(
         log_text = ""
 
     solution_ok = "Your solution is okay!" in log_text
-    if solution_ok and (exit_code is None or exit_code == 0):
+    native = isinstance(r, WindowsRunner)
+    if native and exit_code == 0 and solution_ok:
+        required = {"lean-default", "nanoda"}
+        if running["mode"] == "paranoid":
+            required.update(("leanchecker-paranoid", "lean4lean", "con-leche", "con-ron"))
+        solution_ok = required.issubset(_parse_accepted_kernels(log_text))
+    if solution_ok and (exit_code == 0 or (exit_code is None and not native)):
         kernels = _parse_accepted_kernels(log_text)
         finished = store.finish_verification(
             verification_id=running["id"],
@@ -1005,6 +1047,8 @@ def reconcile_running_verification(
     if has_exit_file:
         kernels = _parse_accepted_kernels(log_text)
         status = "accepted" if (exit_code == 0 and solution_ok) else "rejected"
+        if native and exit_code not in (0, 1):
+            status = "error"
         finished = store.finish_verification(
             verification_id=running["id"],
             status=status,
@@ -1019,7 +1063,7 @@ def reconcile_running_verification(
     # If the record has been running > 5 min with no exit marker and its workspace comparator process
     # is no longer alive, mark it errored so a fresh verification can be started cleanly.
     age_s = time.time() - float(running.get("started_at") or 0.0)
-    if age_s > 300:
+    if age_s > (30 if native else 300):
         alive = _is_comparator_alive(r, log_path)
         if alive is False:
             finished = store.finish_verification(
@@ -1047,6 +1091,30 @@ def start_comparator(
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Launch ``lake comparator`` asynchronously (never blocking HTTP routes beyond wait_seconds)."""
+    project = store.get_project(project_id, db_path=db_path)
+    if not project:
+        raise KeyError(f"Project {project_id!r} not found.")
+    selected = runner or project_runner(project)
+    if isinstance(selected, WindowsRunner):
+        workspace = project["workspace_path"].rstrip("/")
+        with build_lock(workspace + "/logs/.native-admission"):
+            result = _start_comparator(project_id, mode, 0, selected, db_path)
+        wait = max(0, min(int(wait_seconds or 0), 45))
+        deadline = time.monotonic() + wait
+        while result["verification"]["status"] == "running" and time.monotonic() < deadline:
+            latest = reconcile_running_verification(project_id, runner=selected, db_path=db_path)
+            vid = result["verification"]["id"]
+            if latest and latest["id"] == vid:
+                result["verification"] = latest
+            else:
+                result["verification"] = store.get_verification(vid, db_path=db_path)
+            if result["verification"]["status"] == "running":
+                time.sleep(0.25)
+        return result
+    return _start_comparator(project_id, mode, wait_seconds, selected, db_path)
+
+
+def _start_comparator(project_id, mode, wait_seconds, runner, db_path):
     if mode not in store.VALID_VERIFICATION_MODES:
         raise ValueError(f"mode must be 'plain' or 'paranoid' (got {mode!r}).")
     proj = store.get_project(project_id, db_path=db_path)
@@ -1058,11 +1126,11 @@ def start_comparator(
     if running:
         return {"verification": running, "already_running": True}
 
-    r = runner or LeanRunner(load_runner_config())
+    r = runner or project_runner(proj)
     ws = proj["workspace_path"].rstrip("/")
 
     # Guard against spawning a duplicate comparator if a prior detached process is still live in this workspace.
-    if _is_comparator_alive(r, f"{ws}/logs/comparator-") is True:
+    if not isinstance(r, WindowsRunner) and _is_comparator_alive(r, f"{ws}/logs/comparator-") is True:
         detail = store.get_project_detail(project_id, db_path=db_path) or {}
         for v in detail.get("verifications") or []:
             if str(v.get("status") or "") in ("accepted", "rejected"):
@@ -1079,7 +1147,7 @@ def start_comparator(
         )
 
     solution_sha = r.file_sha256(f"{ws}/src/Main.lean") if r.path_exists(f"{ws}/src/Main.lean") else ""
-    ts = int(time.time())
+    ts = f"{int(time.time())}-{uuid.uuid4().hex[:12]}" if isinstance(r, WindowsRunner) else int(time.time())
     log_path = f"{ws}/logs/comparator-{mode}-{ts}.log"
 
     verif = store.create_verification(
@@ -1117,7 +1185,11 @@ echo "$rc" > "${log}.exit"
 exit "$rc"
 """
     try:
-        r.spawn_detached_bash(comparator_script, args=[log_path, flag], cwd=ws)
+        if isinstance(r, WindowsRunner):
+            from .windows_verify_worker import launch
+            launch(r, proj, mode, solution_sha, log_path)
+        else:
+            r.spawn_detached_bash(comparator_script, args=[log_path, flag], cwd=ws)
     except Exception as exc:
         store.finish_verification(
             verification_id=vid,
@@ -1139,12 +1211,14 @@ exit "$rc"
         try:
             while time.time() < deadline:
                 rec = reconcile_running_verification(project_id, runner=r, db_path=db_path)
-                if not rec or rec.get("status") != "running":
+                if not rec or rec["id"] != vid or rec.get("status") != "running":
                     return
                 time.sleep(3.0)
             # Timed out waiting; check once more right on the boundary before stopping the process tree.
             rec = reconcile_running_verification(project_id, runner=r, db_path=db_path)
-            if rec and rec.get("status") == "running":
+            if rec and rec["id"] == vid and rec.get("status") == "running":
+                if isinstance(r, WindowsRunner):
+                    return  # the native worker owns the deadline and its job handles
                 _kill_comparator(r, log_path)
                 log_text = ""
                 try:
